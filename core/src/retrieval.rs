@@ -1,4 +1,6 @@
 pub use sag_protocol::{Term,Trace};
+use crate::mcp_trace;
+use serde_json::json;
 use crate::{
     store::{ScopedStatistics, SearchScope, Store},
     text::{quote, search_terms, tokenize},
@@ -63,12 +65,14 @@ fn expansion_terms_in_scope(
     statistics: Option<&ScopedStatistics>,
     cancel: &CancellationToken,
 ) -> Result<Vec<Term>> {
+    let expansion = mcp_trace::span("expansion.calculate", || json!({"query":query,"seed_ids":seeds.iter().map(|s|s.id).collect::<Vec<_>>(),"limit":limit}));
     let query_words = tokenize(query);
     let query_set: HashSet<_> = query_words.iter().cloned().collect();
     let max_score = seeds.iter().map(|s| s.score).fold(0., f64::max);
     let mut passages = vec![];
     let mut vocabulary: HashSet<String> = query_set.clone();
     for seed in seeds {
+        let split = mcp_trace::span("expansion.split_seed", || json!({"candidate_id":seed.id,"score":seed.score,"content":seed.content}));
         let mut parts = vec![];
         for sentence in sentences(&seed.content)? {
             let names = name_phrases(sentence)?;
@@ -85,13 +89,16 @@ fn expansion_terms_in_scope(
             vocabulary.extend(words.iter().cloned());
             parts.push((sentence.to_owned(), words, names));
         }
+        split.ok(|| json!({"sentences":parts}));
         passages.push((seed, parts));
     }
     let vocabulary: Vec<_> = vocabulary.into_iter().collect();
+    let frequency_span = mcp_trace::span("expansion.document_frequency", || json!({"vocabulary":vocabulary,"body_only":true}));
     let (total, counts) = match statistics {
         Some(stats) => (stats.chunks as f64, stats.frequencies(store, &vocabulary, true, cancel)?),
         None => (store.chunk_count()? as f64, store.frequencies(&vocabulary)?),
     };
+    frequency_span.ok(|| json!({"total_chunks":total,"counts":counts}));
     let frequencies: HashMap<_, _> = counts.into_iter()
         .map(|(term, count)| (term, count as f64)).collect();
     let idf = |term: &str| {
@@ -100,6 +107,9 @@ fn expansion_terms_in_scope(
     };
     let mut ranked: HashMap<String, Term> = HashMap::new();
     for (seed, parts) in passages {
+        let seed_score = mcp_trace::span("expansion.score_seed_terms", || json!({"candidate_id":seed.id,"candidate_score":seed.score,"max_score":max_score}));
+        let mut audits = Vec::new();
+        let mut sentence_audits = Vec::new();
         let weight = 0.5
             + 0.5
                 * if max_score > 0. {
@@ -118,6 +128,9 @@ fn expansion_terms_in_scope(
                     context += idf(&word)
                 }
             }
+            if mcp_trace::enabled() {
+                sentence_audits.push(json!({"sentence":sentence,"words":words,"context":context,"query_terms":unique.iter().filter(|w|query_set.contains(*w)).collect::<Vec<_>>()}));
+            }
             for word in words {
                 *counts.entry(word.clone()).or_default() += 1;
                 let old = contexts.entry(word.clone()).or_default();
@@ -126,11 +139,19 @@ fn expansion_terms_in_scope(
             name_terms.extend(names.iter().map(|(_, _, term)| term.clone()));
         }
         for (term, tf) in counts {
-            if tokenize(&term).iter().all(|w| query_set.contains(w)) || frequencies[&term] == 0. {
+            let is_query = tokenize(&term).iter().all(|w| query_set.contains(w));
+            if is_query || frequencies[&term] == 0. {
+                if mcp_trace::enabled() {
+                    audits.push(json!({"term":term,"tf":tf,"df":frequencies[&term],"excluded":if is_query {"query_word"} else {"not_indexed"}}));
+                }
                 continue;
             }
             let score = (1. + (tf as f64).ln()) * idf(&term) * (1. + contexts[&term]) * weight;
-            if !ranked.contains_key(&term) || score > ranked[&term].score {
+            let selected = !ranked.contains_key(&term) || score > ranked[&term].score;
+            if mcp_trace::enabled() {
+                audits.push(json!({"term":term,"tf":tf,"df":frequencies[&term],"idf":idf(&term),"context":contexts[&term],"weight":weight,"score":score,"replaces_previous":selected}));
+            }
+            if selected {
                 ranked.insert(
                     term.clone(),
                     Term {
@@ -146,7 +167,9 @@ fn expansion_terms_in_scope(
                 );
             }
         }
+        seed_score.ok(|| json!({"candidate_id":seed.id,"weight":weight,"sentences":sentence_audits,"terms":audits}));
     }
+    let rank_terms = mcp_trace::span("expansion.rank_terms", || json!({"limit":limit}));
     let collator = Collator::try_new(&locale!("en").into(), CollatorOptions::new())
         .map_err(|e| anyhow::anyhow!("词项排序初始化失败：{e:?}"))?;
     let mut terms: Vec<Term> = ranked.into_values().collect();
@@ -155,16 +178,21 @@ fn expansion_terms_in_scope(
             .total_cmp(&a.score)
             .then_with(|| collator.compare(&a.term, &b.term))
     });
+    mcp_trace::event("expansion.ranked_terms", || json!({"terms":terms}));
     terms.truncate(limit);
+    rank_terms.ok(|| json!({"selected":terms}));
+    expansion.ok(|| json!({"selected":terms}));
     Ok(terms)
 }
 pub fn interleave(lists: Vec<Vec<Candidate>>, limit: usize) -> Vec<Candidate> {
     let mut seen = HashSet::new();
     let mut result = vec![];
     for rank in 0..limit {
-        for list in &lists {
+        for (list_index,list) in lists.iter().enumerate() {
             if let Some(c) = list.get(rank) {
-                if seen.insert(c.id) {
+                let accepted = seen.insert(c.id);
+                mcp_trace::event("retrieval.interleave_candidate", || json!({"list_index":list_index,"rank":rank,"id":c.id,"accepted":accepted}));
+                if accepted {
                     let mut c = c.clone();
                     c.order = result.len();
                     result.push(c);
@@ -367,7 +395,10 @@ where
     F: FnMut(Vec<Candidate>, Vec<Candidate>) -> Fut,
     Fut: Future<Output = Result<Vec<Candidate>>>,
 {
+    let run = mcp_trace::span("retrieval.run", || json!({"query":query,"scope":scope.paths(),"references":references,"options":options,"file_limit":file_limit}));
+    let index = mcp_trace::span("retrieval.index_version", || json!({}));
     let version = store.version()?;
+    index.ok(|| json!({"version":version}));
     if options.max_hops > 2 { bail!("SAG2 V10 最多扩展两轮") }
     if cancel.is_cancelled() { bail!("已停止") }
     let total_rounds = options.max_hops + 1;
@@ -378,11 +409,18 @@ where
         total_rounds: Some(total_rounds),
     });
     if cancel.is_cancelled() { bail!("已停止") }
+    let titles = mcp_trace::span("retrieval.title_index", || json!({"scope":scope.paths(),"references":references}));
     let corpus = store.retrieval_titles_in_scope(scope, references, cancel)?;
+    titles.ok(|| json!({}));
+    let repair = mcp_trace::span("retrieval.repair_query", || json!({"query":query}));
     let repaired = corpus.repair(query, |term| store.has_candidate_match_in_scope(&quote(term), scope, references, &[]))?;
+    repair.ok(|| json!({"repaired_query":repaired,"changed":repaired!=query}));
+    let tokenize = mcp_trace::span("retrieval.tokenize_query", || json!({"query":repaired}));
     let query_terms = search_terms(&repaired);
     let expression = query_terms.iter().map(|t| quote(t)).collect::<Vec<_>>().join(" OR ");
+    tokenize.ok(|| json!({"terms":query_terms,"expression":expression}));
     if expression.is_empty() && references.is_empty() {
+        run.ok(|| json!({"stop_reason":"empty_query","results":[]}));
         return Ok(SearchOutput {
             results: vec![],
             trace: vec![],
@@ -393,10 +431,12 @@ where
     } else {
         expression
     };
+    let scope_stats = mcp_trace::span("retrieval.scope_statistics", || json!({"version":version}));
     let statistics = match scope {
         SearchScope::Help(_) => None,
         _ => store.scoped_statistics(version, scope, references, cancel)?,
     };
+    scope_stats.ok(|| json!({"scoped":statistics.is_some(),"chunks":statistics.as_ref().map(|s|s.chunks)}));
     let mut retained: Vec<Candidate> = vec![];
     let mut frontier = vec![];
     let mut expanded = HashSet::new();
@@ -406,6 +446,7 @@ where
     let mut trace = vec![];
     let mut latest = IndexMap::<i64, Candidate>::new();
     for hop in 0..=options.max_hops {
+        let hop_span = mcp_trace::span("retrieval.hop", || json!({"hop":hop}));
         if cancel.is_cancelled() {
             bail!("已停止")
         };
@@ -413,6 +454,7 @@ where
             bail!("索引已更新，请重新查询")
         };
         if hop > 0 && frontier.is_empty() {
+            hop_span.ok(|| json!({"hop":hop,"stop_reason":"empty_frontier"}));
             break;
         }
         let mut terms = if hop > 0 {
@@ -421,6 +463,7 @@ where
             vec![]
         };
         if hop > 0 && terms.is_empty() {
+            hop_span.ok(|| json!({"hop":hop,"stop_reason":"no_expansion_terms"}));
             break;
         };
         progress(RetrievalProgress {
@@ -434,12 +477,17 @@ where
             total_rounds: Some(total_rounds),
         });
         let excluded: Vec<i64> = seen.iter().copied().collect();
+        let resolve = mcp_trace::span("retrieval.resolve_terms", || json!({"hop":hop,"terms":terms,"excluded":excluded}));
         corpus.resolve_terms_in_scope(store, &mut terms, scope, references, &excluded)?;
+        resolve.ok(|| json!({"terms":terms}));
         // FTS5 assigns phrase indices in expression order, including duplicates.
+        let rank_stats = mcp_trace::span("retrieval.rank_statistics", || json!({"hop":hop,"query_terms":query_terms,"expansion_terms":terms}));
         let scoped_rank = statistics.as_ref().map(|stats| {
             let phrases = terms.iter().map(|t| t.term.clone()).chain(query_terms.iter().cloned()).collect::<Vec<_>>();
             stats.rank(store, &phrases, cancel)
         }).transpose()?;
+        rank_stats.ok(|| json!({"scoped":scoped_rank.is_some()}));
+        let recall = mcp_trace::span("retrieval.recall", || json!({"hop":hop,"expression":expression,"excluded":excluded,"limit":options.candidate_k}));
         let candidates = if hop == 0 {
             let hits = store.candidate_query_with_rank(
                 &expression,
@@ -453,6 +501,7 @@ where
             for c in hits.iter().take(5) {
                 protected.insert(c.id, c.clone());
             }
+            mcp_trace::event("retrieval.protected_candidates", || json!({"hop":hop,"ids":protected.keys().collect::<Vec<_>>()}));
             if references.is_empty() {
                 hits
             } else {
@@ -494,11 +543,17 @@ where
                 options.candidate_k,
                 scoped_rank.as_ref(),
             )?;
-            interleave(lists, options.candidate_k)
+            let merge = mcp_trace::span("retrieval.interleave", || json!({"ranking":ranking,"required":required,"lists":lists.iter().map(|l|l.iter().map(|c|json!({"id":c.id,"bm25":c.bm25})).collect::<Vec<_>>()).collect::<Vec<_>>(),"limit":options.candidate_k}));
+            let rows = interleave(lists, options.candidate_k);
+            merge.ok(|| json!({"ids":rows.iter().map(|c|c.id).collect::<Vec<_>>()}));
+            rows
         };
+        recall.ok(|| json!({"hop":hop,"candidates":candidates}));
         if candidates.is_empty() {
+            hop_span.ok(|| json!({"hop":hop,"stop_reason":"no_candidates"}));
             break;
         };
+        let build_pool = mcp_trace::span("retrieval.build_pool", || json!({"hop":hop,"protected":protected.keys().collect::<Vec<_>>(),"frontier":frontier.iter().map(|c:&Candidate|c.id).collect::<Vec<_>>(),"new_candidates":candidates.iter().map(|c|c.id).collect::<Vec<_>>()}));
         for c in &frontier {
             carried.insert(c.id, c.clone());
         }
@@ -530,6 +585,7 @@ where
             pool = history.into_iter().take(count-incoming.len()).chain(incoming.into_iter().map(|c| (c.id,c))).collect();
             evidence = retained.iter().take(10).cloned().map(|mut c| {c.previous_score=Some(c.score);c}).collect();
         }
+        build_pool.ok(|| json!({"hop":hop,"pool_ids":pool.keys().collect::<Vec<_>>(),"evidence_ids":evidence.iter().map(|c|c.id).collect::<Vec<_>>() ,"carried":carried.keys().collect::<Vec<_>>()}));
         trace.push(Trace {
             hop,
             candidates: candidates.iter().map(|c| c.id).collect(),
@@ -542,7 +598,19 @@ where
             round: Some(hop + 1),
             total_rounds: Some(total_rounds),
         });
-        retained = rank(score(pool.into_values().collect(), evidence).await?);
+        let model = mcp_trace::span("retrieval.decision_round", || json!({"hop":hop,"pool_ids":pool.keys().collect::<Vec<_>>(),"evidence_ids":evidence.iter().map(|c|c.id).collect::<Vec<_>>()}));
+        let scores = match mcp_trace::scope(model.context(), score(pool.into_values().collect(), evidence)).await {
+            Ok(scores) => scores,
+            Err(error) => {
+                model.error(|| json!({"hop":hop,"error":error.to_string()}));
+                hop_span.error(|| json!({"hop":hop,"reason":"decision_error"}));
+                return Err(error);
+            }
+        };
+        model.ok(|| json!({"hop":hop,"scores":scores.iter().map(|c|json!({"id":c.id,"score":c.score})).collect::<Vec<_>>()}));
+        let sort = mcp_trace::span("retrieval.rank_scored", || json!({"hop":hop}));
+        retained = rank(scores);
+        sort.ok(|| json!({"hop":hop,"ranked":retained.iter().map(|c|json!({"id":c.id,"score":c.score,"order":c.order})).collect::<Vec<_>>()}));
         latest.extend(retained.iter().map(|c| (c.id,c.clone())));
         if cancel.is_cancelled() {
             bail!("已停止")
@@ -558,10 +626,12 @@ where
                     && retained.len() >= target
                     && retained.iter().take(target).all(|c| c.score >= threshold)
                 {
+                    hop_span.ok(|| json!({"hop":hop,"stop_reason":"early_exit_score","threshold":threshold}));
                     break;
                 }
             }
         }
+        let choose = mcp_trace::span("retrieval.select_seeds", || json!({"hop":hop,"seed_k":options.seed_k,"expanded":expanded}));
         frontier = retained
             .iter()
             .filter(|c| !expanded.contains(&c.id))
@@ -569,7 +639,10 @@ where
             .cloned()
             .collect();
         expanded.extend(frontier.iter().map(|c| c.id));
+        choose.ok(|| json!({"hop":hop,"seeds":frontier.iter().map(|c|json!({"id":c.id,"score":c.score})).collect::<Vec<_>>(),"expanded":expanded}));
+        hop_span.ok(|| json!({"hop":hop,"remaining_hops":options.max_hops-hop}));
     }
+    let finalize = mcp_trace::span("retrieval.finalize", || json!({"top_k":options.top_k,"candidate_k":options.candidate_k,"file_limit":file_limit,"retained_ids":retained.iter().map(|c|c.id).collect::<Vec<_>>()}));
     if let Some(limit) = file_limit {
         // The deep-search list also retains already scored matches after the V10 result.
         // This keeps file browsing coverage without another model request.
@@ -583,6 +656,8 @@ where
     } else {
         retained.truncate(options.top_k.min(options.candidate_k));
     }
+    finalize.ok(|| json!({"results":retained}));
+    run.ok(|| json!({"trace":trace,"result_ids":retained.iter().map(|c|c.id).collect::<Vec<_>>()}));
     Ok(SearchOutput {
         results: retained,
         trace,

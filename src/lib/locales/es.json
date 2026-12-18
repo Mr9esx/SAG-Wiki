@@ -2970,5 +2970,6 @@
   "正在等待模型响应": "Esperando la respuesta del modelo",
   "已生成 {value0} 个字符": "{value0} caracteres generados",
   "已读取 {value0}/{value1} 份资料": "{value0}/{value1} archivos leídos",
-  "任务正在运行": "La tarea está en curso"
+  "任务正在运行": "La tarea está en curso",
+  "追踪": "Trazas"
 }

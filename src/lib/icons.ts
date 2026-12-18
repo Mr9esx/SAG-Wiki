@@ -1,6 +1,6 @@
 import brandIconUrl from '../assets/brand-icon.png';
 import {
- ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, ArrowUpRight, Bold, Check, ChevronDown, ChevronRight, ChevronsLeft, CircleHelp, CodeXml, Copy,
+ ArrowLeft, ArrowLeftRight, ArrowRight, ArrowUp, ArrowUpRight, Bold, Check, ChevronDown, ChevronUp, ChevronRight, ChevronsLeft, CircleHelp, CodeXml, Copy,
  SquareCheckBig, Clock3, Link, Rss, Share2, Download, Ellipsis, FileText, Folder, FolderUp, Globe, History, Info, Italic, List, ListOrdered,
  Maximize, MessageSquareText, Minus, Moon, Network, PanelLeft, Pause, Play, Pencil, Plus, Quote, Image as ImageGlyph,
  Redo2, RefreshCw, Route, Search, SlidersHorizontal, Square, Strikethrough, Sun, Trash2, Undo2, X, Plug, CircleAlert,
@@ -18,7 +18,7 @@ const glyph:Record<string,LucideIconData>={
   ['circle',{cx:'9',cy:'16',r:'1',fill:'currentColor',stroke:'none',key:'dot'}],
  ]},
  folder:Folder,eye:Eye,'eye-off':EyeOff,'folder-up':FolderUp,file:FileText,chat:MessageSquareText,search:Search,plus:Plus,
- chevron:ChevronRight,'chevrons-left':ChevronsLeft,down:ChevronDown,check:Check,globe:Globe,settings:SlidersHorizontal,
+ chevron:ChevronRight,'chevrons-left':ChevronsLeft,down:ChevronDown,up:ChevronUp,check:Check,globe:Globe,settings:SlidersHorizontal,
  sun:Sun,moon:Moon,arrow:ArrowUp,back:ArrowLeft,forward:ArrowRight,close:X,panel:PanelLeft,info:Info,
  edit:Pencil,download:Download,refresh:RefreshCw,more:Ellipsis,bold:Bold,italic:Italic,
  strike:Strikethrough,bulletList:List,orderedList:ListOrdered,blockquote:Quote,

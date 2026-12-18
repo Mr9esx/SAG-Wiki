@@ -68,6 +68,7 @@ pub fn tokenize(text: &str) -> Vec<String> {
         // Cache eviction order does not affect tokens; avoid shifting thousands of entries.
         if let Some(tokens) = cache.entries.swap_remove(text) {
             cache.entries.insert(text.to_owned(), tokens.clone());
+            crate::mcp_trace::event("tokenizer.cache_hit", || serde_json::json!({"text":text,"tokens":tokens}));
             return tokens;
         }
     }
@@ -138,8 +139,10 @@ fn has_code_identifier_boundaries(text: &str) -> bool {
 fn tokenize_uncached(text: &str) -> Vec<String> {
     let nfkc: String = text.nfkc().collect();
     let lower = nfkc.to_lowercase();
-    let mut tokens: Vec<String> = JIEBA
-        .cut_for_search(&lower, true)
+    let segmentation = crate::mcp_trace::span("tokenizer.jieba", || serde_json::json!({"text":text,"normalized":lower}));
+    let segmented = JIEBA.cut_for_search(&lower, true);
+    segmentation.ok(|| serde_json::json!({"segments":segmented.iter().map(|token| serde_json::json!({"word":token.word,"keep":WORD.is_match(token.word)&&!STOPS.contains(token.word),"reason":if !WORD.is_match(token.word){"non_word"}else if STOPS.contains(token.word){"stopword"}else{"retained"}})).collect::<Vec<_>>()}));
+    let mut tokens: Vec<String> = segmented
         .into_iter()
         .map(|token| token.word)
         .filter(|s| WORD.is_match(s) && !STOPS.contains(s))
@@ -244,11 +247,14 @@ pub fn quote(text: &str) -> String {
 }
 pub fn search_terms(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
-    tokenize(text)
-        .into_iter()
+    let tokens=tokenize(text);
+    let trace=crate::mcp_trace::span("tokenizer.search_terms", || serde_json::json!({"text":text,"input_tokens":tokens,"limit":80}));
+    let terms: Vec<_> = tokens.into_iter()
         .filter(|s| seen.insert(s.clone()))
         .take(80)
-        .collect()
+        .collect();
+    trace.ok(|| serde_json::json!({"terms":terms}));
+    terms
 }
 pub fn match_query(text: &str) -> String {
     search_terms(text)

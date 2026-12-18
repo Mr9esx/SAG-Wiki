@@ -552,6 +552,7 @@ impl SagTools {
             if args.query.trim().is_empty() || args.query.chars().count() > 2000 {
                 bail!("检索问题不能为空或超过 2000 字符")
             }
+            let prepare = crate::mcp_trace::span("sag.search_prepare", || json!({"query":args.query,"requested_path":args.path,"files_only":files_only}));
             let selected_paths = if files_only {
                 self.selected_file_paths(args.path.as_deref())?
             } else {
@@ -588,6 +589,7 @@ impl SagTools {
             };
             let version = self.store.version()?;
             let key = models::jev_secret(&self.data_dir, &self.settings.jev)?;
+            prepare.ok(|| json!({"scope":scope,"references":refs,"options":options,"index_version":version}));
             let cache_key = store::JevResultKey {
                 query: args.query.clone(),
                 scope: scope.clone(),
@@ -604,9 +606,11 @@ impl SagTools {
                 top_k: options.top_k,
                 early_exit_bits: options.early_exit_score.map(f64::to_bits),
             };
-            let output = if let Some((results, trace)) =
-                self.store.cached_jev_result(version, &cache_key)
-            {
+            let cached = crate::mcp_trace::span("sag.decision_cache", || json!({"index_version":version}));
+            let cached_result = self.store.cached_jev_result(version, &cache_key);
+            cached.ok(|| json!({"hit":cached_result.is_some()}));
+            let output = if let Some((results, trace)) = cached_result {
+                crate::mcp_trace::event("sag.cached_retrieval", || json!({"trace":trace,"results":results}));
                 retrieval::SearchOutput { results, trace }
             } else {
                 let http = self
@@ -672,6 +676,7 @@ impl SagTools {
                 }
                 output
             };
+            let source_span = crate::mcp_trace::span("sag.resolve_sources", || json!({"candidate_ids":output.results.iter().map(|c|c.id).collect::<Vec<_>>() }));
             let mut locations = vec![];
             let mut sources = vec![];
             let mut documents = std::collections::HashMap::new();
@@ -716,6 +721,7 @@ impl SagTools {
             if sources.iter().any(|source| source.table_row) {
                 data["table_citation_instruction"] = json!(TABLE_CITATIONS);
             }
+            source_span.ok(|| json!({"locations":data["locations"],"sources":sources}));
             return Ok(Output { data, sources, trace: output.trace });
         }
         let this = self.clone();

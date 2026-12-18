@@ -61,8 +61,9 @@
  const discoverAvailable=!web&&channels.connected;
  import {workspaceTabs,readTabs,type TabPreferences} from './lib/workspace-tabs';
  export let webVerified=false;
+ export let webTraceEnabled=false;
  const canManage=!web||webVerified;
- const availableTabs=workspaceTabs.filter(tab=>tab.id==='discover'?discoverAvailable:tab.id!=='tasks'||canManage);
+ const availableTabs=[...workspaceTabs.filter(tab=>tab.id==='discover'?discoverAvailable:tab.id!=='tasks'||canManage),...(webTraceEnabled?[{id:'trace',label:'追踪',icon:'route'}]:[])];
  let tabPreferences:TabPreferences={start:web?'files':'ask',hidden:[]};
  $:visibleTabs=availableTabs.filter(tab=>!tabPreferences.hidden.includes(tab.id));
  $:discoverEnabled=discoverAvailable&&!tabPreferences.hidden.includes('discover');
@@ -108,6 +109,7 @@
  import ToolGroup from './components/ToolGroup.svelte';
  import Timestamp from './components/Timestamp.svelte';
  import FolderPicker from './components/FolderPicker.svelte';
+ import McpTraceView from './components/McpTraceView.svelte';
  import FolderIndexSettings from './components/FolderIndexSettings.svelte';
  import type {FolderIndexOptions} from './lib/types';
  let folderIndexPath='';
@@ -229,7 +231,7 @@ let previewDocument:Document|null=null,previewInitialMatch=0,previewLoading=fals
    localSharing=await channels.loadSites();
    void checkSites();
   }
-  setLanguage(settings.language);if(settings.credential_error)notify(settings.credential_error);searchHistory=JSON.parse(localStorage.getItem('sag.search.history')??'[]');tabPreferences=readTabs(settings,availableTabs,canManage);view=tabPreferences.start;await Promise.all([refresh(),history(),web?api<string>('web_library').then(path=>webLibrary=path):undefined]);if(web&&view==='files'&&roots.length)await browse(roots[0].path,true);startupError='';}
+  setLanguage(settings.language);if(settings.credential_error)notify(settings.credential_error);searchHistory=JSON.parse(localStorage.getItem('sag.search.history')??'[]');tabPreferences=readTabs(settings,availableTabs,canManage);view=webTraceEnabled&&location.pathname==='/mcp-trace'?'trace':tabPreferences.start;await Promise.all([refresh(),history(),web?api<string>('web_library').then(path=>webLibrary=path):undefined]);if(web&&view==='files'&&roots.length)await browse(roots[0].path,true);startupError='';}
  async function retryStartup(){if(retrying)return;retrying=true;loading=true;try{await loadWorkspace();}catch(e){startupError=String(e)}finally{retrying=false;loading=false}}
  function closeOnboarding(){localStorage.setItem('sag.onboarding.seen','1');onboardingOpen=false;}
  function openQuickSetup(){quickSetupOpen=true;}
@@ -310,6 +312,7 @@ let previewDocument:Document|null=null,previewInitialMatch=0,previewLoading=fals
  $:if(view==='search'&&focus&&focus===suspendedPreview&&!previewDocument&&!previewLoading)void focusResult(focus,true,true);
  $:fileView=view==='files'||view==='document'||view==='editor';
  $:activeTab=visibleTabs.findIndex(tab=>tab.id===(fileView?'files':view));
+ $:if(webTraceEnabled&&!loading&&view!=='trace'&&location.pathname==='/mcp-trace')window.history.replaceState(null,'','/');
  $:welcomeMotionEnabled=!web&&!onboardingOpen&&!settingsOpen&&!scopeOpen&&!quickSetupOpen&&!historySearchOpen&&!mobileSidebarOpen;
  let slideWorkspaceTab=false;
  $:libraryParent=navigationRoots.some(root=>root.path===selected)?'':dirname(selected);
@@ -893,6 +896,10 @@ let previewDocument:Document|null=null,previewInitialMatch=0,previewLoading=fals
   const destination=next==='files'&&draft?'editor':next;
   slideWorkspaceTab=pointer&&!web&&destination!==view;
   nextDocumentReadRequest();inlineFigureViewer=null;view=destination;menu=null;
+  if(webTraceEnabled){
+   if(destination==='trace'&&location.pathname!=='/mcp-trace')window.history.replaceState(null,'','/mcp-trace');
+   else if(destination!=='trace'&&location.pathname==='/mcp-trace')window.history.replaceState(null,'','/');
+  }
   await tick();
   if(destination==='editor'&&!editorViewing)workspaceContent.querySelector<HTMLElement>('#rich-editor [contenteditable=true]')?.focus({preventScroll:true});
   if(next==='ask')askInput?.focus({preventScroll:true});
@@ -1701,6 +1708,7 @@ let previewDocument:Document|null=null,previewInitialMatch=0,previewLoading=fals
  {/if}
  {#if loading&&view!=='discover'}<div class="empty">{$t("正在打开本地知识库…")}</div>
  {:else if startupError}<div class="empty startup-error"><p>{$t(web?"无法连接网页服务":"无法连接本地 SAG 服务")}</p><p class="startup-error-detail">{$t(startupError)}</p>{#if !web}<p class="startup-error-hint">{$t("如果旧版本的 SAG 服务仍在运行，请先在终端执行 sag service stop，然后重试。")}</p>{/if}<Button.Root class="primary" disabled={retrying} onclick={retryStartup}>{$t("重试")}</Button.Root></div>
+ {:else if view==='trace'&&webTraceEnabled}<McpTraceView theme={settings?.theme??'light'}/>
  {:else if view==='ask'}<div class="ask-layout"><section class="ask-content" class:ask-home={!shownMessages.length&&!pending} class:workspace-home={!shownMessages.length&&!pending} class:has-history={visibleConversations.length>0} use:rememberScroll={{key:helpMode?'sag.assistant.history.scroll':'sag.history.scroll',enabled:!loading&&!shownMessages.length&&!pending}}>{#if !shownMessages.length&&!pending}<div class="welcome"><WelcomeMark glyph="chat" enabled={welcomeMotionEnabled} chooseMotion={chooseWelcomeMotion}/><h1>{helpMode?$t("SAG Wiki 助手"):roots.length?$t("向你的文件提问"):$t("你的文件，直接成为知识库。")}</h1>{#if helpMode}<p>{$t("只依据 SAG Wiki 使用文档回答。")}</p>{:else if roots.length}<p>{$t("跨文件查找信息，随时查看原文。")}</p>{:else if web}<p>{$t("先创建文件夹，再上传文件或文件夹。")}</p><Button.Root class="primary add-folder-cta" onclick={add}>{@html icon('plus')}{$t("创建文件夹")}</Button.Root>{/if}{#if !helpMode&&settings&&!answerReady&&web}<p class="setup-hint" role="status">{$t("请联系管理员配置问答模型。")}</p>{:else if !helpMode&&settings&&answerReady&&!jevReady}<p class="setup-hint" role="status">{#if web}{$t("请联系管理员配置决策模型。配置前仍可使用快速搜索。")}{:else}{$t("未配置 Jev 时只能使用本地快速检索；深入检索与多跳问答需要先配置。")}{#if canManage}<Button.Root class="settings-error-link" onclick={()=>{settingsPage="models";settingsOpen=true}}>{$t("前往设置")}</Button.Root>{/if}{/if}</p>{/if}</div>{:else}<div class="chat-log" bind:this={chatLog} use:followChat={[chatScrollKey,pending,renderedAnswers]}><div class="chat-messages">{#each displayedMessages as m,index}{@const rendered=renderedAnswers[answerKey(m)]}{@const events=answerEvents(m.tool_calls,m.reasoning_blocks)}<div class="user-turn">
  {#if editingMessage===index}<form class="message-editor" on:submit|preventDefault={()=>regenerate(index,editingText.trim())}>
  <Textarea aria-label={$t("编辑问题")} bind:ref={messageInput} bind:value={editingText} oncompositionstart={compositionStart} oncompositionend={compositionEnd} onkeyup={compositionKeyUp} onkeydown={(event:KeyboardEvent)=>{if(imeKey(event))return;if(event.key==='Escape'){editingMessage=null;event.preventDefault()}else if(event.key==='Enter'&&(event.metaKey||event.ctrlKey)){event.preventDefault();if(editingText.trim())void regenerate(index,editingText.trim())}}}/>

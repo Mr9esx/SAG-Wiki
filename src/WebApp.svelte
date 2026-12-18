@@ -4,10 +4,10 @@
  import {logo} from './lib/icons';
  import {t,setLanguage,resolveBrowserLanguage} from './lib/i18n';
  import App from './App.svelte';
- let connected=false,checking=true,busy=false,requiresCode=true,code='',error='';
+ let connected=false,checking=true,busy=false,requiresCode=true,traceEnabled=false,code='',error='';
  async function signIn(accessCode:string){
   busy=true;error='';
-  try{const session=await connectWeb(accessCode.trim());if(session){requiresCode=session.accessCodeRequired;connected=true;code='';}}
+  try{const session=await connectWeb(accessCode.trim());if(session){requiresCode=session.accessCodeRequired;traceEnabled=session.traceEnabled;connected=true;code='';}}
   catch(e){error=e instanceof Error?e.message:String(e);}
   finally{busy=false;}
  }
@@ -21,7 +21,7 @@
 </script>
 
 {#if connected}
- <App webVerified={requiresCode} onWebSignOut={requiresCode?signOut:undefined}/>
+ <App webTraceEnabled={traceEnabled} webVerified={requiresCode} onWebSignOut={requiresCode?signOut:undefined}/>
 {:else if checking}
  <main class="web-login" role="status">{$t('正在连接…')}</main>
 {:else}

@@ -41,5 +41,6 @@ pub mod explore;
 pub mod service;
 pub mod server;
 pub mod http_api;
+mod mcp_trace;
 pub mod api_autostart;
 mod skill_http;

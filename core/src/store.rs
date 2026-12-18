@@ -3480,7 +3480,8 @@ impl Store {
         let batches = thread::scope(|threads| {
             let handles: Vec<_> = (0..workers).map(|worker| {
                 let excluded = &excluded;
-                threads.spawn(move || -> Result<Vec<_>> {
+                let trace = crate::mcp_trace::current();
+                threads.spawn(move || crate::mcp_trace::sync_scope(trace, || -> Result<Vec<_>> {
                     (worker..required.len()).step_by(workers).map(|position| {
                         let rows = self.candidate_query_on(worker, rank, CandidateQuery {
                             scoped_rank: rank.is_some(),
@@ -3494,7 +3495,7 @@ impl Store {
                         })?;
                         Ok((position, rows))
                     }).collect()
-                })
+                }))
             }).collect();
             handles.into_iter().map(|handle| {
                 handle.join().expect("BM25 query worker panicked")
@@ -3510,13 +3511,18 @@ impl Store {
     }
 
     fn candidate_query_on(&self, reader: usize, rank: Option<&ScopedRank<'_>>, key: CandidateQuery) -> Result<Vec<Candidate>> {
+        let query_span = crate::mcp_trace::span("store.candidate_query", || serde_json::json!({"expression":key.expression,"required":key.required,"scope":key.scope,"excluded":key.excluded,"limit":key.limit,"scoped":key.scoped_rank}));
+        let slot_span = crate::mcp_trace::span("store.index_reader", || serde_json::json!({"reader":reader}));
         let mut slot = self.query_reader(reader)?;
         let connection = slot.as_mut().expect("query reader initialized");
         let transaction = connection.transaction()?;
         // The version and candidates come from the same SQLite read snapshot.
         let version = transaction.query_row("SELECT version FROM metadata WHERE id=1", [], |row| row.get(0))?;
         if rank.is_some_and(|r| r.corpus.version != version) { bail!("索引已更新，请重新查询"); }
+        slot_span.ok(|| serde_json::json!({"version":version}));
+        let cache = crate::mcp_trace::span("store.candidate_cache", || serde_json::json!({"version":version}));
         let cached = self.query_cache.lock().expect("query cache mutex poisoned").get(version, &key);
+        cache.ok(|| serde_json::json!({"hit":cached.is_some()}));
         let metadata = if let Some(rows) = cached {
             rows
         } else {
@@ -3537,6 +3543,7 @@ impl Store {
         };
         transaction.commit()?;
         drop(slot);
+        let hydrate = crate::mcp_trace::span("store.hydrate_candidates", || serde_json::json!({"ids":metadata.iter().map(|c|c.id).collect::<Vec<_>>()}));
         let mut documents = HashMap::new();
         let mut hydrated = Vec::with_capacity(metadata.len());
         for candidate in metadata {
@@ -3544,9 +3551,13 @@ impl Store {
                 hydrated.push(candidate);
             }
         }
+        hydrate.ok(|| serde_json::json!({"candidates":hydrated}));
+        let figures = crate::mcp_trace::span("store.attach_figures", || serde_json::json!({"count":hydrated.len()}));
         for candidate in &mut hydrated {
             self.attach_figures(candidate);
         }
+        figures.ok(|| serde_json::json!({"count":hydrated.iter().map(|c|c.figures.len()).sum::<usize>()}));
+        query_span.ok(|| serde_json::json!({"ids":hydrated.iter().map(|c|c.id).collect::<Vec<_>>(),"scores":hydrated.iter().map(|c|c.bm25).collect::<Vec<_>>()}));
         Ok(hydrated)
     }
 
@@ -3649,32 +3660,62 @@ impl Store {
     }
 
     fn query_candidate_metadata(c: &Connection, key: &CandidateQuery, stats: &[u8], documents: Option<&str>) -> Result<Vec<Candidate>> {
-        let sql = "WITH top_hits AS MATERIALIZED (
+        let trace = crate::mcp_trace::enabled();
+        let sql = if trace { "WITH ranked_hits AS MATERIALIZED (
+                SELECT rowid,sag_bm25_trace(chunk_fts,?5,2,2,1) AS detail FROM chunk_fts
+                WHERE chunk_fts MATCH ?1
+                AND rowid NOT IN (SELECT value FROM json_each(?2))
+                AND (?3 IS NULL OR +rowid IN (
+                    SELECT id FROM chunks WHERE document_id IN (SELECT value FROM json_each(?3))
+                ))
+                /* restriction */
+            ), top_hits AS MATERIALIZED (
+                SELECT rowid,sag_bm25_trace_score(detail) AS score,detail,count(*) OVER() AS matched_count
+                FROM ranked_hits ORDER BY score,rowid LIMIT ?4
+            )
+            SELECT c.id,d.id,d.path,d.name,c.heading,c.start_line,c.end_line,c.ranges,h.score,d.hash,c.spans,
+                (SELECT source FROM conversions WHERE output=d.path AND valid=1), h.detail, h.matched_count
+            FROM top_hits h JOIN chunks c ON c.id=h.rowid JOIN documents d ON d.id=c.document_id
+            ORDER BY h.score,c.id"
+        } else { "WITH top_hits AS MATERIALIZED (
                 SELECT rowid,sag_bm25(chunk_fts,?5,2,2,1) AS score FROM chunk_fts
                 WHERE chunk_fts MATCH ?1
                 AND rowid NOT IN (SELECT value FROM json_each(?2))
                 AND (?3 IS NULL OR +rowid IN (
                     SELECT id FROM chunks WHERE document_id IN (SELECT value FROM json_each(?3))
                 ))
+                /* restriction */
                 ORDER BY score,rowid LIMIT ?4
             )
             SELECT c.id,d.id,d.path,d.name,c.heading,c.start_line,c.end_line,c.ranges,h.score,d.hash,c.spans,
                 (SELECT source FROM conversions WHERE output=d.path AND valid=1)
             FROM top_hits h JOIN chunks c ON c.id=h.rowid JOIN documents d ON d.id=c.document_id
-            ORDER BY h.score,c.id";
+            ORDER BY h.score,c.id" };
         let expression = key.required.as_ref().map_or_else(|| key.expression.clone(), |required| format!("({}) AND ({required})", key.expression));
         let mut values: Vec<rusqlite::types::Value> = vec![
-            expression.into(),
+            expression.clone().into(),
             serde_json::to_string(&key.excluded)?.into(),
             documents.map(str::to_owned).into(),
             (key.limit as i64).into(),
             stats.to_vec().into(),
         ];
         let read = |sql: &str, values: &[rusqlite::types::Value]| -> Result<Vec<Candidate>> {
+            let span = crate::mcp_trace::span("store.fts5_bm25", || serde_json::json!({"expression":expression,"ranking_expression":key.expression,"required":key.required,"document_ids":documents.and_then(|v|serde_json::from_str::<serde_json::Value>(v).ok()),"excluded":key.excluded,"limit":key.limit,"rank_statistics":stats.chunks_exact(8).map(|v|f64::from_ne_bytes(v.try_into().unwrap())).collect::<Vec<_>>(),"sql":sql}));
             let mut query = c.prepare(sql)?;
             let mut rows = query.query(rusqlite::params_from_iter(values))?;
             let mut result = vec![];
-            while let Some(row) = rows.next()? { result.push(candidate_metadata(row, result.len())?); }
+            let mut details = Vec::new();
+            let mut matched = 0i64;
+            while let Some(row) = rows.next()? {
+                let candidate = candidate_metadata(row, result.len())?;
+                if trace {
+                    let blob: Vec<u8> = row.get(12)?;
+                    matched = row.get(13)?;
+                    details.push(serde_json::json!({"id":candidate.id,"title":candidate.title,"path":candidate.path,"heading":candidate.heading,"rank":result.len()+1,"detail":crate::mcp_trace::bm25_detail(&blob)}));
+                }
+                result.push(candidate);
+            }
+            span.ok(|| serde_json::json!({"matched_count":matched,"results":details}));
             Ok(result)
         };
         if key.required.is_none() && key.limit >= 100 {
@@ -3687,7 +3728,7 @@ impl Store {
                 selected.truncate((idfs.len() as f64 * 0.55).ceil() as usize);
                 let subset = selected.iter().map(|&i| phrases[i]).collect::<Vec<_>>().join(" OR ");
                 let bound = 2.2 * idfs.iter().enumerate().filter(|(i, _)| !selected.contains(i)).map(|(_, idf)| idf).sum::<f64>();
-                let restricted = sql.replace("ORDER BY score,rowid LIMIT ?4", "AND +rowid IN (SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?6) ORDER BY score,rowid LIMIT ?4");
+                let restricted = sql.replace("/* restriction */", "AND +rowid IN (SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?6)");
                 values.push(subset.into());
                 let possible = read(&restricted, &values)?;
                 values.pop();

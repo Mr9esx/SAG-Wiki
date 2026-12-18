@@ -339,6 +339,12 @@ async fn request_with_runtime_status(
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() { bail!("模型请求超过总时间限制") }
+        let request_span = crate::mcp_trace::span("model.http_attempt", || {
+            let endpoint = reqwest::Url::parse(url).ok().map(|mut u| {
+                u.set_query(None); u.set_fragment(None); let _=u.set_username(""); let _=u.set_password(None); u.to_string()
+            });
+            json!({"attempt":attempt+1,"endpoint":endpoint,"payload":payload,"timeout_secs":timeout,"remaining_ms":remaining.as_millis() as u64})
+        });
         let request = client.post(url).timeout(std::time::Duration::from_secs(timeout).min(remaining)).json(payload);
         let request = if key.is_empty() { request } else { request.bearer_auth(key) };
         let request = with_custom_headers(request, headers);
@@ -346,6 +352,7 @@ async fn request_with_runtime_status(
         match response {
             Ok(response) => {
                 if response.status().is_success() {
+                    request_span.ok(|| json!({"http_status":response.status().as_u16(),"phase":"response_headers"}));
                     return Ok(response);
                 }
                 let status = response.status();
@@ -363,6 +370,7 @@ async fn request_with_runtime_status(
                     String::from_utf8(body.to_vec()).context("模型错误响应不是有效的 UTF-8")?
                 };
                 let detail = redact(&text.chars().take(500).collect::<String>(), key, headers);
+                request_span.error(|| json!({"http_status":status.as_u16(),"retry":retry&&failures<runtime.retry_count,"error":detail}));
                 if !retry || failures >= runtime.retry_count {
                     return Err(RequestError {
                         status: status.as_u16(),
@@ -378,6 +386,7 @@ async fn request_with_runtime_status(
                 on_status(format!("模型响应较慢，正在第 {failures} 次重试"));
             }
             Err(e) => {
+                request_span.error(|| json!({"timeout":e.is_timeout(),"connect":e.is_connect(),"request":e.is_request(),"retry":failures<runtime.retry_count&&(e.is_timeout()||e.is_connect()||e.is_request())}));
                 if failures >= runtime.retry_count || !(e.is_timeout() || e.is_connect() || e.is_request()) {
                     // Preserve the transport cause for buffered summary retries, without URLs.
                     return Err(anyhow!(e.without_url()).context("模型连接失败"));
@@ -388,11 +397,13 @@ async fn request_with_runtime_status(
         }
         let delay = runtime.retry_base_secs.saturating_mul(1u64 << attempt.min(10)).min(runtime.retry_max_secs);
         attempt += 1;
+        let backoff = crate::mcp_trace::span("model.retry_backoff", || json!({"delay_secs":delay,"next_attempt":attempt+1}));
         tokio::select! {
             _ = cancel.cancelled()=>return Err(cancelled()),
             _ = tokio::time::sleep_until(deadline)=>bail!("模型请求超过总时间限制"),
             _ = tokio::time::sleep(std::time::Duration::from_secs(delay))=>{}
         }
+        backoff.ok(|| Value::Null);
     }
 }
 // Estimate all request budgets without serializing or fully tokenizing them.
@@ -550,7 +561,9 @@ pub(crate) async fn score_with_runtime_progress_with_interval(
         Mutex,
     };
     let key = if config.auth_mode == ModelAuthMode::None { "" } else { key };
+    let plan = crate::mcp_trace::span("model.plan_batches", || json!({"model":config.model,"query":query,"candidate_ids":candidates.iter().map(|c|c.id).collect::<Vec<_>>(),"evidence_ids":evidence.iter().map(|c|c.id).collect::<Vec<_>>() }));
     let batches = jev_batches_with_runtime(query, candidates, evidence, &config.model, runtime)?;
+    plan.ok(|| json!({"batches":batches.iter().map(|(_,items)|items.iter().map(|c|c.id).collect::<Vec<_>>()).collect::<Vec<_>>()}));
     let initial_batches = batches.len();
     let endpoint = decisions::Endpoint::new(config);
     let completed = AtomicUsize::new(0);
@@ -639,6 +652,7 @@ async fn score_batch(
     let mut pending = std::collections::VecDeque::from([(payload, items)]);
     let mut scored = vec![];
     while let Some((payload, mut items)) = pending.pop_front() {
+        let batch = crate::mcp_trace::span("model.decision_batch", || json!({"candidate_ids":items.iter().map(|c|c.id).collect::<Vec<_>>(),"request":payload}));
         let on_status = |message: String| {
             *latest_detail.lock().unwrap() = Some(message.clone());
             on_progress(ScoreProgress {
@@ -654,6 +668,7 @@ async fn score_batch(
         {
             Ok(response) => response,
             Err(error) => {
+                batch.error(|| json!({"error":error.to_string(),"candidate_ids":items.iter().map(|c|c.id).collect::<Vec<_>>()}));
                 if items.len() == 1 || !batch_limit_error(&error) {
                     return Err(error);
                 }
@@ -667,6 +682,7 @@ async fn score_batch(
                     detail: Some(message),
                 });
                 let right = items.split_off(items.len() / 2);
+                crate::mcp_trace::event("model.split_batch", || json!({"left":items.iter().map(|c|c.id).collect::<Vec<_>>(),"right":right.iter().map(|c|c.id).collect::<Vec<_>>() }));
                 for group in [right, items] {
                     let mut smaller = payload.clone();
                     smaller["questions"] = Value::Object(group.iter().map(|candidate| {
@@ -678,25 +694,40 @@ async fn score_batch(
                 continue;
             }
         };
-        let answers = data
-            .get("answers")
-            .and_then(Value::as_object)
-            .context("Jev 没有返回 answers")?;
-        if answers.len() != items.len() {
-            bail!("Jev 返回的候选数量不完整")
-        }
-        for c in &mut items {
-            let a = answers
-                .get(&format!("candidate_{}", c.id))
-                .context("Jev 缺少候选评分")?;
-            if a["type"] != "noul" {
-                bail!("Jev 返回的评分类型不正确")
+        let validation = crate::mcp_trace::span("model.validate_scores", || json!({
+            "candidate_ids":items.iter().map(|c|c.id).collect::<Vec<_>>()
+        }));
+        let validated = (|| -> Result<()> {
+            let answers = data
+                .get("answers")
+                .and_then(Value::as_object)
+                .context("Jev 没有返回 answers")?;
+            if answers.len() != items.len() {
+                bail!("Jev 返回的候选数量不完整")
             }
-            c.score = a["noul"]
-                .as_f64()
-                .filter(|v| (0.0..=1.0).contains(v))
-                .context("Jev 返回了无效分数")?;
+            for c in &mut items {
+                let a = answers
+                    .get(&format!("candidate_{}", c.id))
+                    .context("Jev 缺少候选评分")?;
+                if a["type"] != "noul" {
+                    bail!("Jev 返回的评分类型不正确")
+                }
+                c.score = a["noul"]
+                    .as_f64()
+                    .filter(|v| (0.0..=1.0).contains(v))
+                    .context("Jev 返回了无效分数")?;
+            }
+            Ok(())
+        })();
+        match validated {
+            Ok(()) => validation.ok(|| json!({"scores":items.iter().map(|c| json!({"id":c.id,"score":c.score})).collect::<Vec<_>>() })),
+            Err(error) => {
+                validation.error(|| json!({"error":error.to_string()}));
+                batch.error(|| json!({"error":error.to_string()}));
+                return Err(error);
+            }
         }
+        batch.ok(|| json!({"response":data,"scores":items.iter().map(|c| json!({"id":c.id,"score":c.score})).collect::<Vec<_>>() }));
         scored.extend(items);
         let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
         *latest_detail.lock().unwrap() = None;

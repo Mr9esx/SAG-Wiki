@@ -83,6 +83,7 @@ impl ScopedStatistics {
         documents: Arc<str>,
         cancel: &CancellationToken,
     ) -> Result<Self> {
+        let capture = crate::mcp_trace::span("store.scope_statistics_load", || serde_json::json!({"version":version,"documents":serde_json::from_str::<serde_json::Value>(&documents).ok()}));
         let mut query = db.prepare(&format!(
             "SELECT rowid,sag_tokens(chunk_fts) FROM chunk_fts WHERE rowid IN ({MEMBERS}) ORDER BY rowid"
         ))?;
@@ -113,6 +114,7 @@ impl ScopedStatistics {
         } else {
             None
         };
+        capture.ok(|| serde_json::json!({"chunks":chunks,"tokens":tokens,"avgdl":if chunks>0 {tokens as f64/chunks as f64} else {0.0},"ranges":ranges}));
         Ok(Self {
             version,
             documents,
@@ -190,7 +192,9 @@ impl ScopedStatistics {
                 }
             }
         }
+        let capture = crate::mcp_trace::span("store.phrase_frequencies", || serde_json::json!({"body_only":body,"cached_count":results.len(),"missing":missing.iter().map(|(term,_)|term).collect::<Vec<_>>()}));
         if missing.is_empty() {
+            capture.ok(|| serde_json::json!({"counts":results}));
             return Ok(results);
         }
         let runtime = store.runtime_settings();
@@ -227,6 +231,7 @@ impl ScopedStatistics {
         }
         let excess = counts.len().saturating_sub(runtime.query_cache_entries);
         counts.drain(..excess);
+        capture.ok(|| serde_json::json!({"counts":results}));
         Ok(results)
     }
 
@@ -238,7 +243,9 @@ impl ScopedStatistics {
         phrases: &[String],
         cancel: &CancellationToken,
     ) -> Result<ScopedRank<'_>> {
+        let capture = crate::mcp_trace::span("store.scoped_rank", || serde_json::json!({"phrases":phrases,"chunks":self.chunks,"tokens":self.tokens}));
         let mut stats = Vec::new();
+        let mut values = Vec::new();
         if self.chunks > 0 {
             let counts = self.frequencies(store, phrases, false, cancel)?;
             let total = self.chunks as f64;
@@ -248,8 +255,10 @@ impl ScopedStatistics {
                 let idf = ((total - hits + 0.5) / (hits + 0.5)).ln();
                 let weight = if idf <= 0.0 { 1e-6 } else { idf };
                 stats.extend_from_slice(&weight.to_ne_bytes());
+                if crate::mcp_trace::enabled() { values.push(serde_json::json!({"phrase":phrase,"df":hits,"idf":weight})); }
             }
         }
+        capture.ok(|| serde_json::json!({"average_words":if self.chunks>0 {self.tokens as f64/self.chunks as f64}else{0.0},"terms":values}));
         Ok(ScopedRank {
             corpus: self,
             stats,

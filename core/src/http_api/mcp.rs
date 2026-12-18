@@ -1,7 +1,7 @@
 use super::{
     access::KeyScope, folders, run_search, search_with_store, ApiError, HttpResponse, SearchRequest,
 };
-use crate::{model_http::ModelHttp, protocol::*, sag_mcp::SagTools, service::Service, store::Store};
+use crate::{mcp_trace, model_http::ModelHttp, protocol::*, sag_mcp::SagTools, service::Service, store::Store};
 use anyhow::Context;
 use hyper::{body::Incoming, Request, StatusCode};
 use rmcp::{
@@ -28,6 +28,7 @@ struct ApiTools {
     cancel: CancellationToken,
     started: Instant,
     id: String,
+    trace: mcp_trace::Trace,
 }
 
 #[derive(Clone)]
@@ -210,10 +211,16 @@ async fn run_match_tool(
             }),
             None => None,
         };
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(mcp_trace::blocking(move || {
             let _permit = permit;
-            match_documents(store, http, data_dir, input, access, work_cancel, started)
-        }).await.map_err(ApiError::internal)?
+            let span = mcp_trace::span("match.scan", || Value::Null);
+            let result = match_documents(store, http, data_dir, input, access, work_cancel, started);
+            match &result {
+                Ok(v) => span.ok(|| json!({"matched":v["matched"],"count":v["results"].as_array().map(Vec::len)})),
+                Err(e) => span.error(|| json!({"code":e.code})),
+            }
+            result
+        })).await.map_err(ApiError::internal)?
     };
     let _stop_on_drop = child.clone().drop_guard();
     tokio::select! {
@@ -354,31 +361,39 @@ async fn read_tool(
     }
     let cancel = cancel.child_token();
     let _stop_on_drop = cancel.clone().drop_guard();
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(mcp_trace::blocking(move || {
+        let authorize = mcp_trace::span("read.authorize", || json!({"path":input.path}));
         let scopes = match access.validate(&store)? {
             Some(granted) => granted,
             None => store.roots().map_err(ApiError::internal)?.into_iter().map(|root| root.path).collect(),
         };
         let path = store.document_path(&input.path).map_err(|_| document_denied())?;
         check_scoped_document(&store, &access, &scopes, &path)?;
+        authorize.ok(|| json!({"path":path}));
+        let load = mcp_trace::span("read.load_lines", || json!({"path":path,"start_line":input.start_line,"limit":input.limit}));
         let page = store.read_indexed_lines(&path, input.start_line, input.limit, &cancel)
             .map_err(|error| if cancel.is_cancelled() { ApiError::stopped() } else { ApiError::bad(error) })?;
+        load.ok(|| json!({"page":page}));
+        let verify = mcp_trace::span("read.verify_access", || json!({"path":path}));
         access.validate(&store)?;
         check_scoped_document(&store, &access, &scopes, &path)?;
         if let Some(source) = &page.source_path {
             access.check_document(&store, Path::new(source))?;
         }
         if cancel.is_cancelled() { return Err(ApiError::stopped()); }
+        verify.ok(|| Value::Null);
         serde_json::to_value(page).map_err(ApiError::internal)
-    }).await.map_err(ApiError::internal)?
+    })).await.map_err(ApiError::internal)?
 }
 
 impl ServerHandler for ApiTools {
     fn get_info(&self) -> ServerConfig {
+        let span=self.trace.span("mcp.server_info", || Value::Null);
         let mut info = ServerConfig::default();
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
         info.server_info = Implementation::new("sag-wiki", sag_protocol::BUILD_VERSION);
         info.instructions = Some(INSTRUCTIONS.into());
+        span.ok(|| json!({"version":sag_protocol::BUILD_VERSION}));
         info
     }
 
@@ -389,19 +404,25 @@ impl ServerHandler for ApiTools {
     async fn list_tools(
         &self,
         _: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult {
+        let span=self.trace.span("mcp.list_tools", || json!({"rpc_id":context.id}));
+        let result=ListToolsResult {
             tools: tools().into(),
             ..Default::default()
-        })
+        };
+        span.ok(|| json!({"tools":result.tools}));
+        Ok(result)
     }
 
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let trace = self.trace.clone();
+        let tool = trace.span("mcp.tool", || json!({"rpc_id":context.id,"tool":request.name,"arguments":request.arguments}));
+        let result: Result<CallToolResponse, ErrorData> = mcp_trace::scope(tool.context(), async {
         let args = Value::Object(request.arguments.unwrap_or_default());
         let result = match request.name.as_ref() {
             "search" => {
@@ -423,14 +444,14 @@ impl ServerHandler for ApiTools {
                 let page = input.page()?;
                 let store = self.service.store.clone();
                 let access = self.access.clone();
-                tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(mcp_trace::blocking(move || {
                     folders(
                         &store,
                         input.path.as_deref(),
                         &access,
                         Some(page),
                     )
-                })
+                }))
                 .await
                 .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
             }
@@ -459,8 +480,20 @@ impl ServerHandler for ApiTools {
         Ok(match result {
             Ok(value) => CallToolResult::structured(value),
             Err(e) => CallToolResult::structured_error(json!({"code":e.code,"message":e.message})),
+        }.into())
+        }).await;
+        match &result {
+            Ok(CallToolResponse::Complete(value)) if value.is_error == Some(true) =>
+                tool.error(|| json!({"result":value})),
+            Ok(CallToolResponse::Complete(value)) => tool.ok(|| json!({"result":value})),
+            Ok(_) => tool.ok(|| Value::Null),
+            Err(error) => tool.error(|| json!({"error":error})),
         }
-        .into())
+        self.trace.event("mcp.tool_status", || json!({"status":match &result {
+            Ok(CallToolResponse::Complete(value)) if value.is_error==Some(true)=>"error",
+            Ok(_)=>"ok",Err(_)=>"error"
+        }}));
+        result
     }
 }
 
@@ -523,10 +556,13 @@ impl ServerHandler for StdioTools {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let trace = mcp_trace::Trace::open(&id, "stdio");
+        let tool = trace.span("mcp.tool", || json!({"rpc_id":context.id,"tool":request.name,"arguments":request.arguments}));
+        let result: Result<CallToolResponse, ErrorData> = mcp_trace::scope(tool.context(), async {
         self.check_access()?;
         let started = Instant::now();
         let cancel = context.ct;
-        let id = uuid::Uuid::new_v4().to_string();
         let args = Value::Object(request.arguments.unwrap_or_default());
         let result = match request.name.as_ref() {
             "search" => {
@@ -549,9 +585,9 @@ impl ServerHandler for StdioTools {
                     .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
                 let page = input.page()?;
                 let store = self.store.clone();
-                tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(mcp_trace::blocking(move || {
                     folders(&store, input.path.as_deref(), &KeyScope::All, Some(page))
-                })
+                }))
                 .await
                 .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
             }
@@ -584,6 +620,19 @@ impl ServerHandler for StdioTools {
             Err(e) => CallToolResult::structured_error(json!({"code":e.code,"message":e.message})),
         }
         .into())
+        }).await;
+        match &result {
+            Ok(CallToolResponse::Complete(value)) if value.is_error == Some(true) =>
+                tool.error(|| json!({"result":value})),
+            Ok(CallToolResponse::Complete(value)) => tool.ok(|| json!({"result":value})),
+            Ok(_) => tool.ok(|| Value::Null),
+            Err(error) => tool.error(|| json!({"error":error})),
+        }
+        trace.event("mcp.tool_status", || json!({"status":match &result {
+            Ok(CallToolResponse::Complete(value)) if value.is_error==Some(true)=>"error",
+            Ok(_)=>"ok",Err(_)=>"error"
+        }}));
+        result
     }
 }
 
@@ -605,6 +654,7 @@ pub(super) async fn handle(
     started: Instant,
     id: &str,
     local: SocketAddr,
+    trace: mcp_trace::Trace,
 ) -> Result<HttpResponse, ApiError> {
     let mut hosts = vec![local.to_string()];
     if local.ip().is_loopback() {
@@ -616,6 +666,7 @@ pub(super) async fn handle(
         cancel: cancel.clone(),
         started,
         id: id.into(),
+        trace,
     };
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)

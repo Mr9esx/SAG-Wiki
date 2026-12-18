@@ -2970,5 +2970,6 @@
   "正在等待模型响应": "Waiting for the model",
   "已生成 {value0} 个字符": "{value0} characters generated",
   "已读取 {value0}/{value1} 份资料": "{value0}/{value1} files read",
-  "任务正在运行": "Task is running"
+  "任务正在运行": "Task is running",
+  "追踪": "Trace"
 }

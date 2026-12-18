@@ -35,7 +35,7 @@ export async function connectWeb(accessCode:string){
   sessionVersion++;
   if(code)localStorage.setItem(codeKey,code);else localStorage.removeItem(codeKey);
   sessionStorage.removeItem(codeKey);
-  return {accessCodeRequired};
+  return {accessCodeRequired,traceEnabled:session.mcp_trace_enabled===true};
 }
 
 export function disconnectWeb(){
@@ -130,4 +130,13 @@ export async function copyText(text:string){
   document.body.append(field);field.select();
   try{if(!document.execCommand('copy'))throw new Error('浏览器不允许复制');}
   finally{field.remove();if(previous instanceof HTMLElement)previous.focus();}
+}
+
+/** Local administrator-only request trace endpoint. */
+export async function fetchMcpTrace<T>(id?: string,signal?:AbortSignal):Promise<T[]> {
+ const version=sessionVersion;
+ const path=id?'/web/mcp-traces/'+encodeURIComponent(id):'/web/mcp-traces';
+ const response=await fetch(path,{headers:headers(),cache:'no-store',signal});
+ if(response.status===404)throw new Error('追踪记录不存在');
+ return (await webResponse<{items:T[]}>(response,version)).items;
 }

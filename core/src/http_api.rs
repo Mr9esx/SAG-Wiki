@@ -633,14 +633,21 @@ async fn handle_http(
         return web::handle(request, service, &api, stop, disconnected, local, &id).await;
     }
     let is_mcp = request.uri().path() == "/mcp";
+    let trace = if is_mcp { crate::mcp_trace::Trace::open(&id, "http") } else { Default::default() };
+    let http_span = trace.span("mcp.http", || json!({"method":request.method().as_str(),"path":request.uri().path()}));
+    let auth_span = http_span.context().span("mcp.authenticate", || Value::Null);
     let Some((access, allow_delete, key, api_enabled)) = api.authenticate(&request) else {
+        auth_span.error(|| json!({"code":"unauthorized"}));
+        http_span.error(|| json!({"status":401}));
         let mut response = ApiError::unauthorized().response(&id);
         if is_mcp {
             response.headers_mut().insert(hyper::header::WWW_AUTHENTICATE, hyper::header::HeaderValue::from_static("Bearer"));
         }
         return response;
     };
+    auth_span.ok(|| json!({"authorized":true}));
     let Some(service) = service.upgrade() else {
+        http_span.error(|| json!({"status":503,"code":"api_stopped"}));
         return ApiError::stopped().response(&id);
     };
     let cancel = CancellationToken::new();
@@ -648,7 +655,7 @@ async fn handle_http(
     let operation = async {
         if is_mcp {
             request.headers_mut().remove(hyper::header::AUTHORIZATION);
-            mcp::handle(request, service, access, cancel.clone(), started, &id, local).await
+            mcp::handle(request, service, access, cancel.clone(), started, &id, local, http_span.context()).await
         } else {
             if request.uri().path() == "/v1/files/cleanup" {
                 if !allow_delete {
@@ -668,8 +675,16 @@ async fn handle_http(
         result=operation=>result,
     };
     match result {
-        Ok(response) => response,
-        Err(e) => e.response(&id),
+        Ok(response) => {
+            let status = response.status();
+            if status.is_success() { http_span.ok(|| json!({"status":status.as_u16()})); }
+            else { http_span.error(|| json!({"status":status.as_u16()})); }
+            response
+        }
+        Err(e) => {
+            http_span.error(|| json!({"status":e.status.as_u16(),"code":e.code,"message":e.message}));
+            e.response(&id)
+        }
     }
 }
 #[derive(Deserialize)]
@@ -803,17 +818,28 @@ async fn run_search(
         return Err(ApiError::bad("query 需为 1–2000 个字符，mode 为 deep 或 fast，limit 范围 1–100"));
     }
     let deadline = started + Duration::from_secs(if input.mode == "fast" { 30 } else { 60 });
+    let trace = crate::mcp_trace::current();
+    let search_span = trace.span("search.deadline", || json!({"mode":input.mode,"deadline_ms":if input.mode == "fast" { 30_000 } else { 60_000 }}));
+    let child = cancel.child_token();
+    let _stop_on_drop = child.clone().drop_guard();
     let operation = async {
-        let permit = tokio::select! {_=cancel.cancelled()=>return Err(ApiError::stopped()),permit=service.requests.clone().acquire_owned()=>permit.map_err(ApiError::internal)?};
-        let work = tokio::spawn(async move {
+        let queue = trace.span("search.queue", || Value::Null);
+        let permit = tokio::select! {_=child.cancelled()=>return Err(ApiError::stopped()),permit=service.requests.clone().acquire_owned()=>permit.map_err(ApiError::internal)?};
+        queue.ok(|| json!({"acquired":true}));
+        let work = tokio::spawn(crate::mcp_trace::scope(search_span.context(), async move {
             let _permit = permit;
-            search(service, input, access, cancel, started, id).await
-        });
+            search(service, input, access, child, started, id).await
+        }));
         work.await.map_err(ApiError::internal)?
     };
-    tokio::time::timeout_at(deadline, operation).await.map_err(|_| {
+    let result = tokio::time::timeout_at(deadline, operation).await.map_err(|_| {
         ApiError::new(StatusCode::GATEWAY_TIMEOUT, "search_timeout", "搜索请求超时")
-    })?
+    }).and_then(|result| result);
+    match &result {
+        Ok(_) => search_span.ok(|| Value::Null),
+        Err(e) => search_span.error(|| json!({"code":e.code,"status":e.status.as_u16()})),
+    }
+    result
 }
 fn directory(store: &Store, value: &str) -> std::result::Result<PathBuf, ApiError> {
     let path = Path::new(value);
@@ -936,6 +962,7 @@ fn folders(
     access: &KeyScope,
     page: Option<(usize, usize)>,
 ) -> std::result::Result<Value, ApiError> {
+    let trace = crate::mcp_trace::span("folders.enumerate", || json!({"path":path,"page":page}));
     let granted = access.validate(store)?;
     if let Some(path) = path {
         access.resolve(store, &[path.to_owned()])?;
@@ -951,7 +978,9 @@ fn folders(
                     break;
                 }
             }
-            return Ok(sink.finish());
+            let result=sink.finish();
+            trace.ok(|| json!({"result":result}));
+            return Ok(result);
         }
     }
     if let Some(path) = path {
@@ -991,7 +1020,9 @@ fn folders(
             }
         }
     }
-    Ok(sink.finish())
+    let result=sink.finish();
+    trace.ok(|| json!({"result":result}));
+    Ok(result)
 }
 async fn search(
     service: Arc<Service>,
@@ -1031,6 +1062,8 @@ async fn search_with_store(
     {
         return Err(ApiError::bad("query 需为 1–2000 个字符，mode 为 deep 或 fast，limit 范围 1–100"));
     }
+    let request_span = crate::mcp_trace::span("search.execute", || json!({"query":input.query,"mode":input.mode,"paths":input.paths,"exclude":input.exclude,"limit":input.limit}));
+    let scope_span = crate::mcp_trace::span("search.resolve_scope", || json!({"paths":input.paths,"exclude":input.exclude}));
     let scope_store = store.clone();
     let paths = input.paths.clone();
     let exclude = input.exclude.clone();
@@ -1042,10 +1075,13 @@ async fn search_with_store(
         .map_err(ApiError::internal)??;
     let canonical_scope = scope.iter().map(|path| Path::new(path).canonicalize())
         .collect::<std::io::Result<Vec<_>>>().map_err(ApiError::internal)?;
+    scope_span.ok(|| json!({"scope":scope,"files_only":files_only,"canonical_scope":canonical_scope}));
+    let model_ready = crate::mcp_trace::span("search.read_settings", || Value::Null);
     let settings = store.settings().map_err(ApiError::internal)?;
     let jev_configured = !settings.jev.model.trim().is_empty()
         && (settings.jev.auth_mode == crate::types::ModelAuthMode::None
             || crate::models::has_secret(&data_dir, "jev").map_err(ApiError::internal)?);
+    model_ready.ok(|| json!({"decision_configured":jev_configured,"decision_model":settings.jev.model,"retrieval":settings.retrieval}));
     if input.mode == "deep" && !jev_configured {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -1060,19 +1096,22 @@ async fn search_with_store(
         let query = input.query.clone();
         let scope = scope.clone();
         let limit = input.limit;
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(crate::mcp_trace::blocking(move || {
+            let tokenize = crate::mcp_trace::span("search.fast_tokenize", || json!({"query":query}));
             let expression = crate::text::match_query(&query);
+            tokenize.ok(|| json!({"expression":expression}));
             if expression.is_empty() {
                 Ok(vec![])
             } else {
                 let scope = if files_only { store::SearchScope::Files(&scope) } else { store::SearchScope::Paths(&scope) };
                 store.candidate_query_in_scope(&expression, None, scope, &[], &[], limit)
             }
-        })
+        }))
         .await
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?
     } else {
+        let deep = crate::mcp_trace::span("search.deep", || json!({"query":input.query,"limit":input.limit,"scope":scope}));
         let tools = SagTools {
             store: store.clone(),
             http: model_http,
@@ -1089,38 +1128,60 @@ async fn search_with_store(
             if files_only { tools.execute_with_file_scope("search", arguments).await }
             else { tools.execute("search", arguments).await }
         };
-        tokio::select! {_=cancel.cancelled()=>return Err(ApiError::stopped()),result=operation=>result.map_err(|e| {
+        let result = tokio::select! {_=cancel.cancelled()=>return Err(ApiError::stopped()),result=crate::mcp_trace::scope(deep.context(), operation)=>result.map_err(|e| {
             if e.downcast_ref::<crate::models::DecisionRequestError>().is_some() {
                 ApiError::new(StatusCode::BAD_GATEWAY,"decision_request_failed",e)
             } else { ApiError::internal(e) }
-        })?.sources}
+        })};
+        match result {
+            Ok(output) => {
+                deep.ok(|| json!({"trace":output.trace,"sources":output.sources}));
+                output.sources
+            }
+            Err(error) => {
+                deep.error(|| json!({"code":error.code,"message":error.message}));
+                return Err(error);
+            }
+        }
     };
     if cancel.is_cancelled() {
         return Err(ApiError::stopped());
     }
     let token = cancel.clone();
-    let (results,truncated)=tokio::task::spawn_blocking(move||{
+    let (results,truncated)=tokio::task::spawn_blocking(crate::mcp_trace::blocking(move||{
+        let revalidate = crate::mcp_trace::span("search.revalidate_access", || Value::Null);
         access.validate(&store)?;
+        revalidate.ok(|| Value::Null);
+        let group = crate::mcp_trace::span("search.group_source_ranges", || json!({"candidate_ids":candidates.iter().map(|c|c.id).collect::<Vec<_>>()}));
         let mut groups=indexmap::IndexMap::<(String,String),(String,Vec<(usize,usize)>)>::new();
         for candidate in candidates {
             let (_,ranges)=groups.entry((candidate.path,candidate.heading)).or_insert_with(||(candidate.hash,vec![]));
             ranges.extend(candidate.source_spans.iter().map(|span|(span.start_byte,span.end_byte)));
         }
+        group.ok(|| json!({"groups":groups.iter().map(|((path,heading),(_,ranges))| json!({"path":path,"heading":heading,"ranges":ranges})).collect::<Vec<_>>()}));
         let mut results=vec![];let mut bytes=0;
         for ((path,heading),(hash,mut ranges)) in groups {
             if token.is_cancelled(){return Err(ApiError::stopped())}
+            let load = crate::mcp_trace::span("search.read_source", || json!({"path":path,"heading":heading,"requested_ranges":ranges}));
             let document=store.document(Path::new(&path)).map_err(ApiError::internal)?;
+            load.ok(|| json!({"path":path,"content_hash":document.hash,"bytes":document.body.len()}));
+            let verify = crate::mcp_trace::span("search.verify_source", || json!({"path":path,"expected_hash":hash}));
             if document.hash!=hash{return Err(ApiError::internal("文件已修改，请重新搜索"))}
             let canonical=store.authorize(Path::new(&path)).map_err(ApiError::internal)?;
             let source=document.source_path.as_deref().map(|path| store.authorize(Path::new(path))).transpose().map_err(ApiError::internal)?;
             access.check_document(&store, source.as_deref().unwrap_or(&canonical))?;
             if !canonical_scope.iter().any(|s|if files_only {canonical==*s}else{canonical.starts_with(s)||source.as_ref().is_some_and(|path| path.starts_with(s))}){return Err(ApiError::internal("结果超出搜索范围"))}
+            verify.ok(|| json!({"hash":document.hash,"canonical":canonical,"source":source}));
+            let merge = crate::mcp_trace::span("search.merge_source_ranges", || json!({"path":path,"ranges":ranges}));
             ranges.sort_unstable();let mut merged:Vec<(usize,usize)>=vec![];
             for (start,end) in ranges{if let Some(last)=merged.last_mut().filter(|last|start<=last.1){last.1=last.1.max(end)}else{merged.push((start,end))}}
+            merge.ok(|| json!({"path":path,"merged_ranges":merged}));
             let lines=crate::text::Lines::new(&document.body);
             for (start,end) in merged {
+                let excerpt = crate::mcp_trace::span("search.source_excerpt", || json!({"path":path,"range":[start,end]}));
                 let span=lines.span(&document.body,start,end);
                 let result=json!({"path":document.path,"heading":heading,"start_line":span.start_line,"end_line":span.end_line,"content":document.body[span.start_byte..span.end_byte]});
+                excerpt.ok(|| json!({"result":result}));
                 bytes+=serde_json::to_vec(&result).map_err(ApiError::internal)?.len()+1;
                 if bytes>sag_protocol::MAX_RESPONSE as usize-1024{return Ok((results,true))}
                 results.push(result);
@@ -1128,8 +1189,9 @@ async fn search_with_store(
             }
         }
         Ok((results,false))
-    }).await.map_err(ApiError::internal)??;
+    })).await.map_err(ApiError::internal)??;
     let output = json!({"request_id":id,"mode":input.mode,"elapsed_ms":started.elapsed().as_millis() as u64,"results":results,"truncated":truncated});
+    request_span.ok(|| json!({"result":output}));
     Ok(output)
 }
 

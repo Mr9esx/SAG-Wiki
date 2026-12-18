@@ -117,7 +117,12 @@ impl Endpoint {
         cancel: &CancellationToken,
         on_status: &(dyn Fn(String) + Send + Sync),
     ) -> Result<Value> {
-        let payload = self.openai.then(|| openai_request(systemone));
+        let payload = self.openai.then(|| {
+            let encode = crate::mcp_trace::span("model.encode_request", || json!({"protocol":"decisions"}));
+            let body = openai_request(systemone);
+            encode.ok(|| json!({"questions":body["questions"]}));
+            body
+        });
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(runtime.retry_total_secs);
         let send = async |body: &Value, settings: &RuntimeSettings| -> Result<Value> {
@@ -133,13 +138,27 @@ impl Endpoint {
                 on_status,
             )
             .await?;
-            tokio::select! {
+            let read = crate::mcp_trace::span("model.read_response_body", || json!({"http_status":response.status().as_u16()}));
+            let result: Result<Value> = tokio::select! {
                 _ = cancel.cancelled() => Err(cancelled()),
-                data = response.json() => Ok(data?),
+                data = response.json() => data.map_err(Into::into),
+            };
+            match &result {
+                Ok(data) => read.ok(|| json!({"response":data})),
+                Err(e) => read.error(|| json!({"error":e.to_string()})),
             }
+            result
         };
         match send(payload.as_ref().unwrap_or(systemone), runtime).await {
-            Ok(data) if self.openai => systemone_response(data, systemone),
+            Ok(data) if self.openai => {
+                let normalize = crate::mcp_trace::span("model.normalize_response", || json!({"protocol":"decisions"}));
+                let result = systemone_response(data, systemone);
+                match &result {
+                    Ok(data) => normalize.ok(|| json!({"answers":data["answers"]})),
+                    Err(error) => normalize.error(|| json!({"error":error.to_string()})),
+                }
+                result
+            },
             Err(error)
                 if self.openai
                     && error
@@ -147,6 +166,7 @@ impl Endpoint {
                         .is_some_and(|e| e.requires_systemone)
                     && !official_origin(&Url::parse(&self.url)?) =>
             {
+                crate::mcp_trace::event("model.protocol_fallback", || json!({"from":"decisions","to":"systemone"}));
                 on_status("正在切换兼容评分协议重试".into());
                 // A protocol fallback gets one request within the original retry budget.
                 let mut once = runtime.clone();

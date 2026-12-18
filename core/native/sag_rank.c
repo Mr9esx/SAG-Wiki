@@ -134,12 +134,13 @@ static int statsFromBlob(const Fts5ExtensionApi *api,Fts5Context *fts,sqlite3_va
   }
   *out=p;return SQLITE_OK;
 }
-static void cachedBm25(
+static void cachedBm25Impl(
   const Fts5ExtensionApi *pApi,   /* API offered by current FTS version */
   Fts5Context *pFts,              /* First arg to pass to pApi functions */
   sqlite3_context *pCtx,          /* Context for returning result/error */
   int nVal,                       /* Number of values in apVal[] array */
-  sqlite3_value **apVal           /* Array of trailing arguments */
+  sqlite3_value **apVal,          /* Array of trailing arguments */
+  int trace
 ){
   const double k1 = 1.2;          /* Constant "k1" from BM25 formula */
   const double b = 0.75;          /* Constant "b" from BM25 formula */
@@ -150,6 +151,9 @@ static void cachedBm25(
   int nInst = 0;                  /* Value returned by xInstCount() */
   double D = 0.0;                 /* Total number of tokens in row */
   double *aFreq = 0;              /* Array of phrase freq. for current row */
+  /* Optional detail captures the exact values during this invocation. */
+  double *detail = 0;
+  int tracedInst = 0;
 
   /* Calculate the phrase frequency (symbol "f(qi,D)" in the documentation)
   ** for each phrase in the query for the current row. */
@@ -158,13 +162,26 @@ static void cachedBm25(
     aFreq = pData->aFreq;
     memset(aFreq, 0, sizeof(double) * pData->nPhrase);
     rc = pApi->xInstCount(pFts, &nInst);
+    if( rc==SQLITE_OK && trace ){
+      sqlite3_uint64 bytes = (5u + 6u*(sqlite3_uint64)pData->nPhrase + 3u*(sqlite3_uint64)nInst)*sizeof(double);
+      detail = sqlite3_malloc64(bytes);
+      if(!detail) rc = SQLITE_NOMEM;
+      else memset(detail, 0, (size_t)bytes);
+    }
   }
   for(i=0; rc==SQLITE_OK && i<nInst; i++){
     int ip; int ic; int io;
     rc = pApi->xInst(pFts, i, &ip, &ic, &io);
     if( rc==SQLITE_OK ){
       double w = (nVal > ic+1) ? sqlite3_value_double(apVal[ic+1]) : 1.0;
-      if(ip < pData->nPhrase) aFreq[ip] += w;
+      if(ip < pData->nPhrase) {
+        aFreq[ip] += w;
+        if(detail) {
+          if(ic>=0 && ic<3) detail[5+6*ip+3+ic] += 1;
+          double *instance = detail+5+6*pData->nPhrase+3*tracedInst++;
+          instance[0] = ip; instance[1] = ic; instance[2] = io;
+        }
+      }
     }
   }
 
@@ -179,15 +196,43 @@ static void cachedBm25(
   ** error has occurred, throw an exception. */
   if( rc==SQLITE_OK ){
     for(i=0; i<pData->nPhrase; i++){
-      score += pData->aIDF[i] * (
-          ( aFreq[i] * (k1 + 1.0) ) / 
+      double contribution = pData->aIDF[i] * (
+          ( aFreq[i] * (k1 + 1.0) ) /
           ( aFreq[i] + k1 * (1 - b + b * D / pData->avgdl) )
       );
+      score += contribution;
+      if(detail) {
+        detail[5+6*i] = pData->aIDF[i];
+        detail[5+6*i+1] = aFreq[i];
+        detail[5+6*i+2] = -contribution;
+      }
     }
-    sqlite3_result_double(pCtx, -1.0 * score);
+    if(detail) {
+      detail[0] = -1.0 * score;
+      detail[1] = D;
+      detail[2] = pData->avgdl;
+      detail[3] = pData->nPhrase;
+      detail[4] = tracedInst;
+      sqlite3_result_blob64(pCtx, detail, (5u+6u*(sqlite3_uint64)pData->nPhrase+3u*(sqlite3_uint64)tracedInst)*sizeof(double), sqlite3_free);
+    } else sqlite3_result_double(pCtx, -1.0 * score);
   }else{
+    sqlite3_free(detail);
     sqlite3_result_error_code(pCtx, rc);
   }
+}
+
+static void cachedBm25(const Fts5ExtensionApi *api,Fts5Context *fts,sqlite3_context *ctx,int argc,sqlite3_value **argv){
+  cachedBm25Impl(api,fts,ctx,argc,argv,0);
+}
+static void tracedBm25(const Fts5ExtensionApi *api,Fts5Context *fts,sqlite3_context *ctx,int argc,sqlite3_value **argv){
+  cachedBm25Impl(api,fts,ctx,argc,argv,1);
+}
+static void tracedScore(sqlite3_context *ctx,int argc,sqlite3_value **argv){
+  (void)argc;
+  if(sqlite3_value_bytes(argv[0])<(int)sizeof(double)){ sqlite3_result_error_code(ctx,SQLITE_MISMATCH);return; }
+  double score;
+  memcpy(&score,sqlite3_value_blob(argv[0]),sizeof(score));
+  sqlite3_result_double(ctx,score);
 }
 
 
@@ -222,5 +267,9 @@ int sqlite3_extension_init(sqlite3 *db,char **error,const sqlite3_api_routines *
   if(rc!=SQLITE_OK)return rc;
   rc=api->xCreateFunction(api,"sag_tokens",0,rowTokens,0);
   if(rc!=SQLITE_OK)return rc;
-  return api->xCreateFunction(api,"sag_bm25",0,cachedBm25,0);
+  rc=api->xCreateFunction(api,"sag_bm25",0,cachedBm25,0);
+  if(rc!=SQLITE_OK)return rc;
+  rc=api->xCreateFunction(api,"sag_bm25_trace",0,tracedBm25,0);
+  if(rc!=SQLITE_OK)return rc;
+  return sqlite3_create_function_v2(db,"sag_bm25_trace_score",1,SQLITE_UTF8|SQLITE_DETERMINISTIC,0,tracedScore,0,0,0);
 }

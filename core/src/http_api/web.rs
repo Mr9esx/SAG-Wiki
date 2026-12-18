@@ -44,8 +44,8 @@ pub(super) fn external_origin(value: &str) -> anyhow::Result<String> {
 pub(super) fn owns(path: &str) -> bool {
     matches!(
         path,
-        "/" | "/index.html" | "/favicon.png" | "/web/session" | "/web/operation" | "/web/events" | "/web/upload" | "/web/chat-image"
-    ) || path.starts_with("/assets/")
+        "/" | "/index.html" | "/favicon.png" | "/web/session" | "/web/operation" | "/web/events" | "/web/upload" | "/web/chat-image" | "/mcp-trace" | "/web/mcp-traces"
+    ) || path.starts_with("/web/mcp-traces/") || path.starts_with("/assets/")
         || path.starts_with("/textfold/")
 }
 
@@ -124,11 +124,40 @@ async fn route(
         }
     }
     let path = request.uri().path();
+    let trace_page = path == "/mcp-trace";
+    let trace_api = path == "/web/mcp-traces" || path.starts_with("/web/mcp-traces/");
+    if trace_page && (!crate::mcp_trace::configured() || !local_matches || !local.ip().is_loopback()) {
+        return Err(missing());
+    }
+    if trace_api {
+        if !crate::mcp_trace::configured() || !local_matches || !local.ip().is_loopback() || request.method()!=Method::GET {
+            return Err(missing());
+        }
+        let administrator = {
+            let config=api.config.lock().unwrap();
+            config.web_code.as_deref().is_some_and(|code|request.headers().get(header::AUTHORIZATION)
+                .and_then(|value|value.to_str().ok()).and_then(|value|value.strip_prefix("Bearer "))
+                .is_some_and(|token|bool::from(token.as_bytes().ct_eq(code.as_bytes()))))
+        };
+        if !administrator || closed.is_cancelled() { return Err(ApiError::unauthorized()); }
+        let id=path.strip_prefix("/web/mcp-traces/").map(str::to_owned);
+        let bytes=tokio::task::spawn_blocking(move||match id {
+            Some(id)=>crate::mcp_trace::read(&id),
+            None=>crate::mcp_trace::list().and_then(|items|serde_json::to_vec(&json!({"items":items})).map_err(std::io::Error::other)),
+        }).await.map_err(ApiError::internal)?.map_err(|error| {
+            if matches!(error.kind(),std::io::ErrorKind::InvalidInput|std::io::ErrorKind::NotFound) { missing() }
+            else { ApiError::internal(error) }
+        })?;
+        return Ok(Response::builder()
+            .header(header::CONTENT_TYPE,"application/json; charset=utf-8")
+            .header(header::CACHE_CONTROL,"no-store")
+            .body(Full::new(Bytes::from(bytes)).boxed()).unwrap());
+    }
     if !path.starts_with("/web/") {
         if request.method() != Method::GET {
             return Err(missing());
         }
-        let path = if path == "/" { "/index.html" } else { path };
+        let path = if path == "/" || trace_page { "/index.html" } else { path };
         let (_, bytes) = ASSETS
             .iter()
             .find(|(route, _)| *route == path)
@@ -163,7 +192,7 @@ async fn route(
     if path == "/web/session" && request.method() == Method::GET {
         return Ok(response(
             StatusCode::OK,
-            json!({"version":sag_protocol::BUILD_VERSION,"access_code_required":access_code_required}),
+            json!({"version":sag_protocol::BUILD_VERSION,"access_code_required":access_code_required,"mcp_trace_enabled":access_code_required&&crate::mcp_trace::configured()&&local_matches&&local.ip().is_loopback()}),
         ));
     }
     let service = service.upgrade().ok_or_else(ApiError::stopped)?;
